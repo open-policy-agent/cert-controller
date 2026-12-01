@@ -802,12 +802,27 @@ func (r *ReconcileWH) Reconcile(ctx context.Context, request reconcile.Request) 
 			if rotatedCA {
 				return reconcile.Result{}, nil
 			}
+
+			// The delegate may have refreshed the secret even though this
+			// call didn't perform the rotation itself: CertRotator.Start's
+			// bootstrap call and this reconcile share the same delegate and
+			// can race on first startup, and refreshCertIfNeeded only
+			// reports rotatedCA for whichever one actually wrote the
+			// update. Re-fetch so we build the webhook's CA bundle from the
+			// secret as it stands now, not the snapshot read before the
+			// delegate ran, which may still have been empty.
+			if err := r.cache.Get(r.ctx, request.NamespacedName, secret); err != nil {
+				if k8sErrors.IsNotFound(err) {
+					return reconcile.Result{}, nil
+				}
+				return reconcile.Result{Requeue: true}, err
+			}
 		}
 
 		artifacts, err := buildArtifactsFromSecret(secret)
 		if err != nil {
 			crLog.Error(err, "secret is not well-formed, cannot update webhook configurations")
-			return reconcile.Result{}, nil
+			return reconcile.Result{Requeue: true}, err
 		}
 
 		// Ensure certs on webhooks
