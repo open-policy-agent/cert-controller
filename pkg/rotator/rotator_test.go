@@ -255,6 +255,51 @@ func TestKeepPreviousCAOnRotation(t *testing.T) {
 	}
 }
 
+// A server certificate refresh drops only the previous CAs that have expired
+// since the CA rotation, and keeps the signing CA first.
+func TestKeepPreviousCAServerRefreshDropsExpired(t *testing.T) {
+	rotator := *cr
+	rotator.CertName = defaultCertName
+	rotator.KeyName = defaultKeyName
+	rotator.CaCertDuration = defaultCaCertValidityDuration
+	rotator.ServerCertDuration = defaultServerCertValidityDuration
+	rotator.LookaheadInterval = defaultLookaheadInterval
+	rotator.KeepPreviousCAOnRotation = true
+
+	signingCA, err := rotator.CreateCACert(begin, end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredCA, err := rotator.CreateCACert(begin.Add(-2*time.Hour), time.Now().Add(-1*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousCA, err := rotator.CreateCACert(begin.Add(-1*time.Hour), end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, key, err := rotator.CreateCertPEM(signingCA, begin, end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := *signingCA
+	bundle.CertPEM = append(append(append([]byte{}, signingCA.CertPEM...), expiredCA.CertPEM...), previousCA.CertPEM...)
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "certs"}}
+	populateSecret(cert, key, rotator.CertName, rotator.KeyName, &bundle, secret)
+	rotator.writer = fake.NewClientBuilder().WithObjects(secret.DeepCopy()).Build()
+
+	if err := rotator.refreshCerts(false, secret); err != nil {
+		t.Fatal(err)
+	}
+	want := append(append([]byte{}, signingCA.CertPEM...), previousCA.CertPEM...)
+	if got := secret.Data[caCertName]; string(got) != string(want) {
+		t.Fatalf("%s is not the signing CA followed by the unexpired previous CA:\n%s", caCertName, got)
+	}
+	if !rotator.validServerCert(secret.Data[caCertName], secret.Data[rotator.CertName], secret.Data[rotator.KeyName]) {
+		t.Fatal("server cert is not valid")
+	}
+}
+
 func assertCABundle(t *testing.T, rotator *CertRotator, secret *corev1.Secret, previousCA *KeyPairArtifacts, wantCerts int) {
 	t.Helper()
 	bundle := secret.Data[caCertName]
