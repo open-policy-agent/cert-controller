@@ -541,6 +541,14 @@ func TestNamespacedCache(t *testing.T) {
 	// This secret will be visible to the rotator
 	createSecret(ctx, g, c, key)
 
+	err = c.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: key.Namespace,
+			Name:      "unrelated-secret",
+		},
+	})
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "creating unrelated secret")
+
 	// These secrets are in other namespaces and will be ignored
 	for i := 1; i < 5; i++ {
 		key := types.NamespacedName{Namespace: fmt.Sprintf("test-namespace-%d", i), Name: "test-secret"}
