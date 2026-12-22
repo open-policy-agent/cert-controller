@@ -3,7 +3,7 @@ module github.com/open-policy-agent/cert-controller
 go 1.26.7
 
 require (
-	github.com/onsi/gomega v1.46.0
+	github.com/onsi/gomega v1.47.0
 	github.com/open-policy-agent/frameworks/constraint v0.0.0-20241101234656-e78c8abd754a
 	github.com/pkg/errors v0.9.1
 	go.uber.org/atomic v1.12.0
