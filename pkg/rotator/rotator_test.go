@@ -3,13 +3,16 @@ package rotator
 import (
 	"context"
 	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/onsi/gomega"
 	externaldatav1beta1 "github.com/open-policy-agent/frameworks/constraint/pkg/apis/externaldata/v1beta1"
+	"go.uber.org/atomic"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -19,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	apiregistrationv1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -842,4 +846,176 @@ func createSecret(ctx context.Context, g *gomega.WithT, c client.Writer, secretK
 
 func strPtr(s string) *string {
 	return &s
+}
+
+// stubSecretCache answers Secret reads from an in-memory value this test
+// controls directly, standing in for the informer cache that CertRotator.Start
+// and Reconcile share. Every other object (the webhook configuration
+// ensureCerts reads and updates) is served by a real, already-synced client,
+// since that part of the flow isn't what's under test here.
+type stubSecretCache struct {
+	cache.Cache
+	key      types.NamespacedName
+	fallback client.Reader
+
+	mu     sync.Mutex
+	secret corev1.Secret
+}
+
+func (s *stubSecretCache) set(secret corev1.Secret) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.secret = secret
+}
+
+func (s *stubSecretCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if secret, ok := obj.(*corev1.Secret); ok && key == s.key {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		*secret = *s.secret.DeepCopy()
+		return nil
+	}
+	return s.fallback.Get(ctx, key, obj, opts...)
+}
+
+func (s *stubSecretCache) WaitForCacheSync(_ context.Context) bool {
+	return true
+}
+
+// TestReconcileRecoversWhenDelegateLosesRefreshRace is a regression test for a
+// race between CertRotator.Start's bootstrap refresh and a Reconcile call: the
+// two share the exact same refreshCertIfNeededDelegate closure with no lock
+// between them, so one of them can lose a concurrent write to the Secret. When
+// that happens, refreshCertIfNeeded's own retry correctly reports
+// rotatedCA == false for the loser (someone else's write already landed), but
+// Reconcile used to go on to build the webhook's CA bundle from the Secret it
+// had read *before* calling the delegate -- still empty -- rather than
+// re-reading it. That produced exactly the symptom seen in production: "Cert
+// secret is not well-formed, missing ca.crt", logged once, with no retry,
+// because the stale read was treated as a definitive, unrecoverable failure.
+//
+// This test drives Reconcile directly against a Secret it controls, so the
+// race is deterministic instead of depending on goroutine scheduling: the
+// delegate here always "wins" from Reconcile's perspective (rotatedCA ==
+// false) while also being the one to populate the Secret, exactly modeling
+// the losing side of the real race.
+func TestReconcileRecoversWhenDelegateLosesRefreshRace(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	g := gomega.NewWithT(t)
+	mgr := setupManager(g)
+	c := mgr.GetClient()
+	wg := StartTestManager(ctx, mgr, g)
+	// cancel must run before wg.Wait(): Wait blocks until the manager's
+	// Start(ctx) goroutine returns, which only happens once ctx is canceled.
+	// Defers run LIFO, so cancel is deferred last to run first.
+	defer wg.Wait()
+	defer cancel()
+
+	// The stub serves every read of this key, so the Secret itself is never
+	// created in the API server.
+	key := types.NamespacedName{Namespace: "test-reconcile-concurrent-refresh", Name: "test-secret"}
+
+	wh := &admissionv1.ValidatingWebhookConfiguration{
+		Webhooks: []admissionv1.ValidatingWebhook{
+			{
+				Name:        "testpolicy.kubernetes.io",
+				SideEffects: &sideEffectNone,
+				ClientConfig: admissionv1.WebhookClientConfig{
+					URL: strPtr("https://localhost/webhook"),
+				},
+				AdmissionReviewVersions: []string{"v1", "v1beta1"},
+			},
+		},
+	}
+	// A generated name keeps repeated runs against the shared envtest API
+	// server from colliding.
+	wh.SetGenerateName("test-webhook-concurrent-refresh-")
+	g.Expect(c.Create(ctx, wh)).NotTo(gomega.HaveOccurred(), "creating webhookConfig")
+	whName := wh.GetName()
+	defer func() {
+		g.Expect(c.Delete(context.Background(), wh)).NotTo(gomega.HaveOccurred(), "deleting webhookConfig")
+	}()
+
+	// A valid CA + server cert, built the same way refreshCerts would, to
+	// stand in for the write the winning side of the race performs.
+	writerRotator := &CertRotator{
+		CAName:         "ca",
+		CAOrganization: "org",
+		DNSName:        "service.namespace",
+		ExtKeyUsages:   &[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	begin := time.Now().Add(-1 * time.Hour)
+	end := time.Now().Add(defaultCaCertValidityDuration)
+	caArtifacts, err := writerRotator.CreateCACert(begin, end)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "creating CA cert")
+	cert, keyPEM, err := writerRotator.CreateCertPEM(caArtifacts, begin, end)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "creating server cert")
+
+	var populated corev1.Secret
+	populateSecret(cert, keyPEM, defaultCertName, defaultKeyName, caArtifacts, &populated)
+
+	// Reconcile only injects ca.crt, so a CA key it can't parse itself (PKCS#8
+	// rather than buildArtifactsFromSecret's PKCS#1) must not block injection.
+	pkcs8Key, err := x509.MarshalPKCS8PrivateKey(caArtifacts.Key)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "marshaling CA key as PKCS#8")
+	populated.Data[caKeyName] = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8Key})
+
+	stub := &stubSecretCache{key: key, fallback: c}
+
+	// next is what the delegate writes to the Secret before returning.
+	var next corev1.Secret
+	delegateCalled := false
+	r := &ReconcileWH{
+		cache:         stub,
+		writer:        c,
+		scheme:        mgr.GetScheme(),
+		ctx:           context.Background(),
+		secretKey:     key,
+		webhooks:      []WebhookInfo{{Name: whName, Type: Validating}},
+		wasCAInjected: atomic.NewBool(false),
+		refreshCertIfNeededDelegate: func() (bool, error) {
+			delegateCalled = true
+			// The write lands before the delegate returns, exactly like the
+			// "server certs refreshed" log line that precedes the loser's
+			// "no cert refresh needed" in production -- but it's not *this*
+			// call's own rotation, so rotatedCA is correctly false.
+			stub.set(next)
+			return false, nil
+		},
+	}
+
+	caBundle := func() []byte {
+		got := &admissionv1.ValidatingWebhookConfiguration{}
+		g.Expect(mgr.GetAPIReader().Get(ctx, types.NamespacedName{Name: whName}, got)).NotTo(gomega.HaveOccurred(), "reading webhookConfig")
+		return got.Webhooks[0].ClientConfig.CABundle
+	}
+
+	// A Secret that is still malformed after the delegate ran must be
+	// retried, not dropped.
+	next = corev1.Secret{}
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	g.Expect(err).To(gomega.HaveOccurred(), "reconciling a malformed secret")
+	g.Expect(delegateCalled).To(gomega.BeTrue(), "expected the delegate to run")
+	g.Expect(r.wasCAInjected.Load()).To(gomega.BeFalse(), "CA injected from a malformed secret")
+	g.Expect(caBundle()).To(gomega.BeEmpty(), "webhook updated from a malformed secret")
+
+	// A Secret that started terminating while the delegate ran must not be
+	// injected.
+	next = *populated.DeepCopy()
+	now := metav1.Now()
+	next.SetDeletionTimestamp(&now)
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "reconciling a terminating secret")
+	g.Expect(r.wasCAInjected.Load()).To(gomega.BeFalse(), "CA injected from a terminating secret")
+	g.Expect(caBundle()).To(gomega.BeEmpty(), "webhook updated from a terminating secret")
+
+	// Reset the stub so Reconcile's first read doesn't see the terminating
+	// Secret from the previous step.
+	stub.set(corev1.Secret{})
+	next = populated
+	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "reconciling")
+	g.Expect(r.wasCAInjected.Load()).To(gomega.BeTrue(), "expected CA to be injected")
+	g.Expect(caBundle()).To(gomega.Equal(caArtifacts.CertPEM), "webhook CA bundle")
 }
