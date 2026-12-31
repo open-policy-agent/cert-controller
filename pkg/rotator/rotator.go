@@ -542,6 +542,21 @@ func buildArtifactsFromSecret(secret *corev1.Secret) (*KeyPairArtifacts, error) 
 	}, nil
 }
 
+func caCertFromSecret(secret *corev1.Secret) ([]byte, error) {
+	caPem, ok := secret.Data[caCertName]
+	if !ok {
+		return nil, errors.New(fmt.Sprintf("Cert secret is not well-formed, missing %s", caCertName))
+	}
+	caDer, _ := pem.Decode(caPem)
+	if caDer == nil {
+		return nil, errors.New("bad CA cert")
+	}
+	if _, err := x509.ParseCertificate(caDer.Bytes); err != nil {
+		return nil, errors.Wrap(err, "while parsing CA cert")
+	}
+	return caPem, nil
+}
+
 // CreateCACert creates the self-signed CA cert and private key that will
 // be used to sign the server certificate.
 func (cr *CertRotator) CreateCACert(begin, end time.Time) (*KeyPairArtifacts, error) {
@@ -817,16 +832,22 @@ func (r *ReconcileWH) Reconcile(ctx context.Context, request reconcile.Request) 
 				}
 				return reconcile.Result{Requeue: true}, err
 			}
+			if !secret.GetDeletionTimestamp().IsZero() {
+				return reconcile.Result{}, nil
+			}
 		}
 
-		artifacts, err := buildArtifactsFromSecret(secret)
+		// Only the CA certificate is injected, so don't parse the CA key here:
+		// a key format the delegate accepts but buildArtifactsFromSecret
+		// doesn't would otherwise requeue an unchanged Secret forever.
+		caPem, err := caCertFromSecret(secret)
 		if err != nil {
 			crLog.Error(err, "secret is not well-formed, cannot update webhook configurations")
 			return reconcile.Result{Requeue: true}, err
 		}
 
 		// Ensure certs on webhooks
-		if err := r.ensureCerts(artifacts.CertPEM); err != nil {
+		if err := r.ensureCerts(caPem); err != nil {
 			return reconcile.Result{}, err
 		}
 
